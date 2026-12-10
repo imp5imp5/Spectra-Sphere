@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.venv/
+frame.png
+bg_preview.png
+multab.bin
