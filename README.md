@@ -6,8 +6,6 @@ A Z80 ray tracer for the **ZX Spectrum 48K**: two spheres orbit above a checkerb
 
 [![Spectra Sphere — animated preview](assets/spectra-sphere.gif)](assets/spectra-sphere.mp4)
 
-[Watch the full video · MP4](assets/spectra-sphere.mp4)
-
 ## Quick start
 
 1. Download [raydemo.tap](raydemo.tap).
