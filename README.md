@@ -18,11 +18,12 @@ The demo starts automatically once loaded. Running the included TAP image requir
 
 - The screen is **256 × 192** pixels. The main tracing grid is **64 × 48**, with one ray per 4 × 4 pixel block.
 - Cells along sphere edges are refined to **2 × 2** pixel blocks, using 16 rays per 8 × 8 cell.
-- Ray–sphere intersections use finite differences: the main pass needs two 32-bit additions per ray.
-- Shading uses a square-root lookup table and integer arithmetic, with 64 shade levels per sphere.
+- Ray–sphere intersections use finite differences in 16-bit fixed point: two 16-bit additions per ray. The scale is chosen per orbit phase, and the start of every ray row stays exact in 32 bits.
+- Shading uses a normal map with 64 shade levels per sphere. For every orbit phase, `gen.py` fits the surface normal of each sphere as an affine function of the cell position. The Z80 evaluates the fit with additions only and looks the shade up in a 32 × 32 table. Inside a sphere, every other cell of a row takes the mean shade of its neighbours.
 - Ordered Bayer dithering blends `INK` and `PAPER` colors within each Spectrum attribute cell.
 - Only cells whose state has changed are redrawn. The background is restored from the saved screen.
 - Geometry tables cover 128 phases of a full orbit. A reference Python model allows byte-for-byte comparison with the Z80 output.
+- The demo runs at about 8 frames per second on average, and at about 5.3 frames per second at the slowest point, when a sphere passes close to the camera (measured in emulation).
 
 ## Building from source
 
@@ -52,7 +53,7 @@ sjasmplus raytrace.z80
 python make_tap.py
 ```
 
-`gen_dither.py` generates the background and color tables. `gen.py` generates the geometry and math tables.
+`gen_dither.py` generates the background and color tables. `gen.py` generates the geometry and shading tables.
 
 ## Verification and tools
 
@@ -95,10 +96,11 @@ By default, the profiler covers one full orbit: 128 frames.
 | [`model.py`](model.py) | Reference integer model of the renderer |
 | [`gen.py`](gen.py) | Geometry and math table generation |
 | [`gen_dither.py`](gen_dither.py) | Background, dithering, and color table generation |
-| [`make_tap.py`](make_tap.py) | Packages the code and background into a TAP image with a BASIC loader |
+| [`make_tap.py`](make_tap.py) | Packages the code, shading tables, and background into a TAP image with a BASIC loader |
 | [`verify.py`](verify.py) | Byte-for-byte model comparison and frame-rate measurement |
 | [`run.py`](run.py) | Headless emulation and screenshot capture |
 | [`zprof.py`](zprof.py) | Z80 T-state execution profiler |
-| `gtab.bin`, `sqt.bin`, `exptab.bin`, `phtab.bin` | Geometry and math tables |
+| `phtab.bin`, `exptab.bin`, `nmtab.bin` | Geometry and shading tables (`nmtab.bin`: normal map and per-phase shading fits) |
+| `gtab.bin`, `sqt.bin` | Tables of the earlier shading, still included in the image but no longer used |
 | `bg.bin`, `bgdom.bin`, `pattab.bin`, `ramptab.bin` | Background and color tables |
 | [`assets/spectra-sphere.mp4`](assets/spectra-sphere.mp4) | Full demo video |

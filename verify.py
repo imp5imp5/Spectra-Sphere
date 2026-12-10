@@ -17,13 +17,17 @@ BG = open('bg.bin', 'rb').read()
 PAT = open('pattab.bin', 'rb').read()
 RAMP = open('ramptab.bin', 'rb').read()
 BGDOM = open('bgdom.bin', 'rb').read()
+NM = open('nmtab.bin', 'rb').read()
+NMTAB = 0xCC00
 
 
 def boot(theta=0, stop=False):
     s = zx.Spectrum(headless=True)
     s.write(ADDR, BIN)
     # zx writes above 0xC000 only page-aligned
-    s.write(0xC000, bytes(BGSCR - 0xC000) + BG, ram_page=0)
+    hi = bytearray(BGSCR - 0xC000)
+    hi[NMTAB - 0xC000:NMTAB - 0xC000 + len(NM)] = NM
+    s.write(0xC000, bytes(hi) + BG, ram_page=0)
     s.write(THETA_A, bytes([theta & 255]))
     s.write(STOPF_A, b'\x01' if stop else b'\x00')
     s.pc = ENTRY
@@ -47,11 +51,12 @@ def cell_of(addr):
     return (y // 8) * 32 + (addr & 31)
 
 
-def compare(s, label):
+def compare(s, label, exp=None):
     theta = s.read(THETA_A, 1)[0]
     ph = (theta >> 1) & 127
     got = bytes(s.read(0x4000, 6912))
-    exp = model.screen(ph, BG, PAT, RAMP, BGDOM)
+    if exp is None:                  # first frame: drawn over the background
+        exp = model.screen(ph, BG, PAT, RAMP, BGDOM)
     bad = sorted({cell_of(a) for a in range(6912) if got[a] != exp[a]})
     st = model.cell_states(ph)
     full = sum(1 for t, m, u in st if m == 0xFFFF)
@@ -89,10 +94,21 @@ if __name__ == '__main__':
         worst = max(worst, compare(s, 'single'))
     if not args:
         for secs in (7.3, 16.1, 33.7):       # the last one wraps THETA
+            # the screen depends on the frames before (shade hysteresis):
+            # count the frames and replay them on the model
             s = boot()
-            s.run(duration=secs)
+            prev, steps = 0, 0
+            for _ in range(int(secs * 50)):
+                s.run(duration=0.02)
+                cur = s.read(THETA_A, 1)[0]
+                steps += ((cur - prev) & 255) // 2
+                prev = cur
             s.write(STOPF_A, b'\x01')        # finish the current frame, halt
             run_to_halt(s)
-            worst = max(worst, compare(s, 'free run'))
+            steps += ((s.read(THETA_A, 1)[0] - prev) & 255) // 2
+            d = model.Display(BG, PAT, RAMP, BGDOM)
+            for n in range(steps + 1):
+                exp = d.frame(n & 127)
+            worst = max(worst, compare(s, f'free run ({steps + 1} frames)', exp))
         print(f'frame rate (one orbit): {orbit_fps():.2f} fps')
     print('PASS' if worst == 0 else 'FAIL')

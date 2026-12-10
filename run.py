@@ -5,14 +5,18 @@ import numpy as np
 import zx
 from PIL import Image
 
-ADDR, PC, BGSCR = 0x5B00, 0x9340, 0xE400
+ADDR, PC, NMTAB, BGSCR = 0x5B00, 0x9340, 0xCC00, 0xE400
 
 
-def load_run(binpath='raydemo.bin', bgpath='bg.bin', run_s=3.0):
+def load_run(binpath='raydemo.bin', bgpath='bg.bin', run_s=3.0,
+             nmpath='nmtab.bin'):
     s = zx.Spectrum(headless=True)
     s.write(ADDR, open(binpath, 'rb').read())
     # zx writes above 0xC000 only page-aligned
-    s.write(0xC000, bytes(BGSCR - 0xC000) + open(bgpath, 'rb').read(), ram_page=0)
+    hi = bytearray(BGSCR - 0xC000)
+    nm = open(nmpath, 'rb').read()
+    hi[NMTAB - 0xC000:NMTAB - 0xC000 + len(nm)] = nm
+    s.write(0xC000, bytes(hi) + open(bgpath, 'rb').read(), ram_page=0)
     s.pc = PC
     s.run(duration=run_s)
     return s

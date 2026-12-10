@@ -1,4 +1,4 @@
-SPECTRA SPHERE v5 - трассировщик лучей для ZX Spectrum 48K
+SPECTRA SPHERE v7 - трассировщик лучей для ZX Spectrum 48K
 ==========================================================
 
 Запуск
@@ -7,9 +7,10 @@ SPECTRA SPHERE v5 - трассировщик лучей для ZX Spectrum 48K
 Файлы
   raytrace.z80   исходник демки (sjasmplus 1.24)
   model.py       точная модель на Python: что должно быть на экране
-  gen.py         таблицы геометрии: gtab, sqt, exptab, phtab (.bin)
+  gen.py         таблицы: gtab, sqt, exptab, phtab, nmtab (карта нормалей
+                 и подгонка освещения по фазам, в памяти с 0xCC00)
   gen_dither.py  фон и цвета: bg, pattab, ramptab, bgdom (.bin) (numpy, Pillow)
-  make_tap.py    сборка raydemo.tap из raydemo.bin и bg.bin
+  make_tap.py    сборка raydemo.tap из raydemo.bin, nmtab.bin и bg.bin
   verify.py      сверка экрана эмулятора с моделью байт в байт + кадры/с
   zprof.py       точный профиль по тактам (путь к sjasmplus внутри файла)
   run.py         запуск без окна, снимок экрана в frame.png

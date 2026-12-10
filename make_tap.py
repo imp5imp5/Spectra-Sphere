@@ -3,18 +3,21 @@
 #   python make_tap.py              -> raydemo.tap
 #   python make_tap.py -o other.tap
 #
-#   10 BORDER 0: CLEAR 40959: LOAD ""CODE : LOAD ""CODE : RANDOMIZE USR 40960
+#   10 BORDER 0: CLEAR 35839: LOAD ""CODE : LOAD ""CODE : RANDOMIZE USR stub
 #
-# Block 1: [stub + raydemo.bin] at 0xA000.  raydemo.bin lives at 0x5B00..,
-# over the BASIC system variables, so it cannot be LOADed in place: the stub
-# (DI first) copies it down to 0x5B00 and jumps to the entry 0x9340; the
-# demo initialises its own buffers and never returns.
+# Block 1: [raydemo.bin + nmtab.bin + stub] at 0x8C00.  raydemo.bin lives at
+# 0x5B00.., over the BASIC system variables, so it cannot be LOADed in place:
+# the stub (DI first) copies it down to 0x5B00, then nmtab.bin (normal map
+# and shading fits) up to 0xCC00, and jumps to the entry 0x9340; the demo
+# initialises its own buffers and never returns.  Both copies go to lower
+# addresses than their sources, and the stub sits above every destination.
 # Block 2: bg.bin (background screen, 6912 bytes) straight to 0xE400.
 import argparse, struct
 
 BIN_ADDR, ENTRY = 0x5B00, 0x9340     # 'start' in raytrace.z80
-LOAD_ADDR = 0xA000
+LOAD_ADDR = 0x8C00
 BG_ADDR = 0xE400            # BGSCR in raytrace.z80
+NM_ADDR = 0xCC00            # NMAP in raytrace.z80
 
 
 def tap_block(flag, data):
@@ -40,25 +43,31 @@ def basic_line(no, body):
     return struct.pack('>H', no) + struct.pack('<H', len(body)) + body
 
 
-def stub(payload_len):
+def stub(img_len, nm_len):
     s = bytearray()
     s += b'\xf3'                                         # di
-    s += b'\x21' + struct.pack('<H', 0)                  # ld hl, payload (patched)
+    s += b'\x21' + struct.pack('<H', LOAD_ADDR)          # ld hl, image
     s += b'\x11' + struct.pack('<H', BIN_ADDR)           # ld de, 0x5B00
-    s += b'\x01' + struct.pack('<H', payload_len)        # ld bc, len
+    s += b'\x01' + struct.pack('<H', img_len)            # ld bc, len
+    s += b'\xed\xb0'                                     # ldir
+    s += b'\x11' + struct.pack('<H', NM_ADDR)            # ld de, 0xCC00 (hl: nmtab)
+    s += b'\x01' + struct.pack('<H', nm_len)             # ld bc, len
     s += b'\xed\xb0'                                     # ldir
     s += b'\xc3' + struct.pack('<H', ENTRY)              # jp ENTRY
-    s[2:4] = struct.pack('<H', LOAD_ADDR + len(s))
     return bytes(s)
 
 
-def build(binpath, bgpath):
+def build(binpath, bgpath, nmpath='nmtab.bin'):
     img = open(binpath, 'rb').read()
     bg = open(bgpath, 'rb').read()
+    nm = open(nmpath, 'rb').read()
     assert len(bg) == 6912
-    assert BIN_ADDR + len(img) <= LOAD_ADDR, 'image would overlap the loader'
-    code = stub(len(img)) + img
-    assert LOAD_ADDR + len(code) <= BG_ADDR, 'staged image would overlap bg'
+    code = img + nm + stub(len(img), len(nm))
+    stub_addr = LOAD_ADDR + len(img) + len(nm)
+    assert LOAD_ADDR + len(code) <= BG_ADDR, 'staged block would overlap bg'
+    assert BIN_ADDR + len(img) <= stub_addr, 'image copy would hit the stub'
+    assert NM_ADDR <= LOAD_ADDR + len(img), 'nmtab copy must go downwards'
+    assert NM_ADDR + len(nm) <= stub_addr, 'nmtab copy would hit the stub'
 
     T = {'BORDER': 0xE7, 'CLEAR': 0xFD, 'LOAD': 0xEF, 'CODE': 0xAF,
          'RANDOMIZE': 0xF9, 'USR': 0xC0}
@@ -66,7 +75,7 @@ def build(binpath, bgpath):
             bytes([T['CLEAR']]) + num(LOAD_ADDR - 1) + b':' +
             bytes([T['LOAD']]) + b'""' + bytes([T['CODE']]) + b':' +
             bytes([T['LOAD']]) + b'""' + bytes([T['CODE']]) + b':' +
-            bytes([T['RANDOMIZE'], T['USR']]) + num(LOAD_ADDR))
+            bytes([T['RANDOMIZE'], T['USR']]) + num(stub_addr))
     prog = basic_line(10, line)
 
     tap = header(0, 'raydemo', len(prog), 10, len(prog)) + tap_block(0xFF, prog)

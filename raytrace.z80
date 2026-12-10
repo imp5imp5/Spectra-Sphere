@@ -1,5 +1,5 @@
 ; ============================================================================
-;  S P E C T R A   S P H E R E   v3  -  a Z80 ray tracer for the ZX Spectrum
+;  S P E C T R A   S P H E R E   v7  -  a Z80 ray tracer for the ZX Spectrum
 ; ----------------------------------------------------------------------------
 ;  A magenta and a cyan chrome sphere orbit over a checkerboard plane under a
 ;  synthwave sky.  Sky, sun and plane are a static pixel-resolution
@@ -10,13 +10,15 @@
 ;
 ;  Per ray only the sign of disc = s^2 - K*Q is needed.  disc is quadratic
 ;  in the grid position, so it is walked with finite differences: two
-;  32-bit additions per ray, no multiplication.  An edge cell's 16 fine
-;  rays are walked the same way, anchored at its bottom-right coarse ray
-;  (REFINE).  Once per covered cell the
-;  shade is computed: root = fsqrt(disc) (table), t*K = -s - root,
-;  n.L = L.L + t*(D.L) (one 16x8 multiply via quarter squares),
-;  64 shades -> RAMPTAB (attr, dither level).  Intermediate colours are an
-;  ordered 8x8 Bayer dither of each cell's ink and paper.
+;  16-bit additions per ray on disc / 2^k (k = 5..7 per phase; row starts
+;  stay exact in 32 bits), no multiplication.  An edge cell's 16 fine rays
+;  are walked the same way, anchored at its bottom-right coarse ray
+;  (REFINE).  Once per covered cell the shade comes from a normal map: an
+;  affine fit of the normal's x, y over the cells (per phase, from gen.py)
+;  indexes a 32x32 table of 64 shades; inside a sphere every other cell
+;  of a row takes the mean of its neighbours.  Shade -> RAMPTAB (attr,
+;  dither level).  Intermediate colours are an ordered 8x8 Bayer dither of
+;  each cell's ink and paper.
 ;
 ;  Frame: SPHERE_PASS x2 fills coverage masks + shades into buffers, then
 ;  COMPOSE redraws only the cells whose state changed.  Edge cells merge the
@@ -28,10 +30,10 @@
 ;
 ;  Memory map:
 ;    0x4000-0x5AFF  screen
-;    0x5B00         GTAB     768   s8 G = 64*D.L/K per cell
+;    0x5B00         GTAB     768   u8 -G, G = 64*D.L/K per cell (unused since v7)
 ;    0x5E00         EXPTAB   16    fine-mask nibble -> pixel byte
 ;    0x5E20         THETA, STOPF (in the image: verify.py sets them)
-;    0x5F00         SQT      256   fsqrt table
+;    0x5F00         SQT      256   root table (unused since v7)
 ;    0x6000         PHTAB    10240 per phase+sphere setup records (40 bytes)
 ;    0x8800         CODE2    1024  more code
 ;    0x8C00         PATTAB   520   dither patterns, level 0..64
@@ -42,6 +44,9 @@
 ;    0xC400         STAB     128   s step table of the traced sphere
 ;    0xC500         variables (zeroed at start)
 ;    0xC800         MULTAB   1024  quarter squares n*n/4, n=0..511 (built at start)
+;    0xCC00         NMAP     1024  normal map: shade by u, v (tape block 3)
+;    0xD000         AFFTAB   3072  affine u, v fits per phase and sphere
+;    0xDC00         UXT, VXT 128   per frame u, v of the cell columns
 ;    0xE400         stack top (grows down into free RAM)
 ;    0xE400-0xFEFF  BGSCR    background screen (own tape block)
 ; ============================================================================
@@ -73,6 +78,10 @@ FM1L    EQU 0xBB00          ;               sphere 1
 FM0H    EQU 0xBE00          ; fine mask hi, sphere 0
 FM1H    EQU 0xC100          ;               sphere 1
 STAB    EQU 0xC400          ; per sphere: s16 sX*(j - 2*xlo) at STAB + 2j
+NMAP    EQU 0xCC00          ; 1024 shade 0..63 by (v>>8)*32 + (u>>8) (tape block)
+AFFTAB  EQU 0xD000          ; 3072 per phase+sphere: U0, UX, UY, V0, VX, VY s16
+UXT     EQU 0xDC00          ; 64: per frame u of each cell column (s16 by 2*cx)
+VXT     EQU 0xDC40          ; 64: v alike
 STACKTOP EQU 0xE400
 BGSCR   EQU 0xE400
 BGOFS   EQU (BGSCR-0x4000)>>8   ; 0xA4: screen page -> background copy page
@@ -95,9 +104,9 @@ CIDX    EQU VARS+14         ; u16 COMPOSE cell index 0..767
 SPTR    EQU VARS+16         ; u16 screen address of the cell
 APTR    EQU VARS+18         ; u16 attribute address of the cell
 T0      EQU VARS+20         ; u32 disc of the shaded sample
-T1      EQU VARS+24         ; u16 scratch
-SVAL    EQU VARS+28         ; s16 s of the shaded sample
-GV      EQU VARS+30         ; s8 G of the cell
+RUV     EQU VARS+24         ; s16 u, v offset of the current cell row
+RVV     EQU VARS+26
+UYV     EQU VARS+28         ; s16 u, v step per cell row
 TOPV    EQU VARS+31         ; new cell state
 UNDV    EQU VARS+33
 SCOL    EQU VARS+34         ; dominant colour of the top shade (normalised)
@@ -117,15 +126,17 @@ CYV     EQU VARS+108
 CNTC    EQU VARS+109
 MASKV   EQU VARS+110        ; u16 fine mask of the new cell state
 T2      EQU VARS+112        ; s32 d1 at the refined cell's BR ray
-C0V     EQU VARS+116        ; s32 per-sphere constants for REFINE
-C1V     EQU VARS+120
-C2V     EQU VARS+124
-WV      EQU VARS+128        ; s32 W = Ly*s - Q*dy
+C0K     EQU VARS+116        ; s16 per sphere, REFINE constants / 2^k
+C1K     EQU VARS+120
+C2K     EQU VARS+124
+FXV     EQU VARS+128        ; s16 fine second differences: ddX, ddY, dXY
+FYV     EQU VARS+130
 QDV     EQU VARS+132        ; s32 scratch
-ROWF    EQU VARS+136        ; s32 fine walk: value at row start
-ROWFP   EQU VARS+140        ; s32               p-difference at row start
-COLFQ   EQU VARS+144        ; s32               q-difference
-QV      EQU VARS+148        ; u16 Q of the sphere
+FXYV    EQU VARS+136
+PF3     EQU VARS+140        ; s16 fine walk: p step of row q = 3
+QSV     EQU VARS+144        ; s16               q step
+KSV     EQU VARS+148        ; k - 5: shift of the s term
+KHV     EQU VARS+149        ; k >> 1: root shift
 FMV     EQU VARS+150        ; u16 fine mask being built
 QCNT    EQU VARS+152
 NOFS    EQU VARS+153        ; page offset of the near sphere's buffers (0/3)
@@ -142,29 +153,33 @@ GOFS    EQU VARS+176        ; u16 GTAB - M base: IY + GOFS -> G of the cell
 QROW    EQU VARS+178        ; u16 ROWCELL for which QDYC is valid
 QDYC    EQU VARS+180        ; (unused)
 ROFS    EQU VARS+184        ; STAB byte offset of the shaded sample (0 / 2)
-K0V     EQU VARS+188        ; s32 per cell row: C0 + 4*Q*dy
-K1V     EQU VARS+192        ; s32               C2 - 8*Q*dy
-S32V    EQU VARS+196        ; s32 4*Ly*s of the refined cell
+R0V     EQU VARS+188        ; s16 per cell row: c0 + q4, q4 = 4*Q*dy / 2^k
+R1V     EQU VARS+192        ; s16               c2 - 2*q4
+STV     EQU VARS+196        ; s16 32*Ly/8*s / 2^k of the refined cell
 ROWM4   EQU VARS+200        ; 4 pixel-row masks, one per fine row
 ZERO8   EQU VARS+208        ; 8 zero bytes (never written)
-NUMH    EQU VARS+216        ; high byte of num in HIT
-RF3     EQU VARS+220        ; s32 REFINE: start value of fine row q = 3..0
+VYV     EQU VARS+216
+RF3     EQU VARS+220        ; s16 REFINE: start value of fine row q = 3..0
 RF2     EQU VARS+224
 RF1     EQU VARS+228
 RF0     EQU VARS+232
-PF2     EQU VARS+236        ; s32 p step of fine row q = 2..0 (q = 3: ROWFP)
+PF2     EQU VARS+236        ; s16 p step of fine row q = 2..0
 PF1     EQU VARS+240
 PF0     EQU VARS+244
 TREM    EQU VARS+248        ; cells of the row after its last top-hit cell
+PCC     EQU VARS+252        ; u16 c of the deferred cell's TL ray
+PCIY    EQU VARS+254        ; u16 its M address
 R_XLO   EQU REC+0
 R_XHI   EQU REC+1
 R_YLO   EQU REC+2
 R_YHI   EQU REC+3
 R_S     EQU REC+4           ; s16 s at the current row's first sample
+; row values scaled by 2^(8-k): bytes 1..2 are the 16-bit walk values
 R_DISC  EQU REC+6           ; s32 disc at the current row's first sample
 R_DX    EQU REC+10          ; s32 first x difference at the row start
 R_DY    EQU REC+14          ; s32 first y difference (row to row)
-R_DDX   EQU REC+18          ; s32
+R_X     EQU REC+18          ; s16 round(ddX / 2^k): 16-bit dd along a row
+R_Q     EQU REC+20          ; u16 Q = |L|^2 - r^2
 R_DDY   EQU REC+22          ; s32
 R_DXY   EQU REC+26          ; s32
 R_SX    EQU REC+30          ; s16
@@ -173,6 +188,7 @@ R_LLT   EQU REC+34          ; s16
 R_M     EQU REC+36
 R_BASE  EQU REC+37
 R_NEAR  EQU REC+38
+R_K     EQU REC+39          ; k: the walk holds disc / 2^k
 
 ; ============================================================================
         ORG GTAB
@@ -292,6 +308,27 @@ mainloop:
         adc     hl, bc
         ex      de, hl
         exx
+        ENDM
+
+; ADV16: c += d ; d += x  (16-bit walk: c = HL, d = DE, x = BC)
+        MACRO ADV16
+        add     hl, de
+        ex      de, hl
+        add     hl, bc
+        ex      de, hl
+        ENDM
+
+; FT16: one fine ray of REFINE: A |= msk if HL >= 0
+        MACRO FT16 msk
+        bit     7, h
+        jr      nz, $+4
+        or      msk
+        ENDM
+
+; SRA16: HL >>= 1 arithmetic
+        MACRO SRA16
+        sra     h
+        rr      l
         ENDM
 
 ; FPOINT: one fine ray of REFINE: shift (disc >= 0) into the mask byte at
@@ -434,13 +471,6 @@ SPHERE_PASS:
         ret     z                   ; sphere off screen
         ld      a, (R_NEAR)
         ld      (NEARV), a
-        ld      a, (R_M)            ; HITC multiplies by M = 3 or 5
-        cp      3
-        ld      a, 0x29             ; add hl, hl
-        jr      nz, .m5
-        xor     a                   ; nop
-.m5:
-        ld      (HITC.mpatch), a
         ld      hl, CURR            ; CURR := CURR u box
         ld      de, R_XLO
         call    UNION
@@ -450,6 +480,7 @@ SPHERE_PASS:
         sub     (hl)
         inc     a
         ld      (NCOLS), a
+        call    SHSETUP             ; u, v tables of the shading fit
         ld      a, (R_YHI)
         ld      hl, R_YLO
         sub     (hl)
@@ -510,14 +541,9 @@ SPHERE_PASS:
         ld      a, 1
         ld      (BITL), a
 .row:
-        ld      hl, (R_DISC)
-        ld      de, (R_DX)
-        ld      bc, (R_DDX)
-        exx
-        ld      hl, (R_DISC+2)
-        ld      de, (R_DX+2)
-        ld      bc, (R_DDX+2)
-        exx
+        ld      hl, (R_DISC+1)      ; c = disc / 2^k
+        ld      de, (R_DX+1)        ; d
+        ld      bc, (R_X)           ; x
         ld      iy, (ROWCELL)
         ld      a, (NCOLS)
         ld      ixl, a              ; cells left in the row
@@ -527,19 +553,22 @@ SPHERE_PASS:
         ; The hits of a sample row form one run (disc is concave along a
         ; row: ddX < 0), so a row ends at the end of its run.
 .tcell:                             ; ---- top half: bits 1, 2 (M is clear)
+        ; Inside the run the shade is traced only for every other cell: a
+        ; cell with odd cx at least 2 cells from both run ends gets the
+        ; mean of its neighbours.  From the third cell of the run on, odd
+        ; cells are deferred (c, cell saved); reaching the TL of the cell 2
+        ; to the right proves the right margin and resolves the mean, a
+        ; run end before that traces the deferred cell after all.
         ld      a, 255
         ld      (TREM), a           ; no top hits
+        ld      ixh, 0              ; cells of the run so far
 .tc:                                ; before the run
-        exx
         bit     7, h                ; disc < 0 ?
-        exx
         jr      z, .tin
-        ADVANCE
-        exx
+        ADV16
         bit     7, h
-        exx
         jr      z, .trh
-        ADVANCE
+        ADV16
         inc     iy
         dec     ixl
         jp      nz, .tc
@@ -547,24 +576,30 @@ SPHERE_PASS:
 .trh:                               ; the run starts at a TR sample
         call    HITR                ; first hit of the cell: shade
         ld      (iy+0), 2
+        ld      ixh, 1
         jr      .tnext
 .tin:                               ; TL hit: the cell's first sample
         call    HITL
-        ADVANCE
-        exx
+        inc     ixh
+        ADV16
         bit     7, h
-        exx
         jr      nz, .tend           ; TR missed: the run ends here
         ld      (iy+0), 3
 .tnext:
-        ADVANCE
+        ADV16
         inc     iy
         dec     ixl
         jr      z, .tlast
-        exx                         ; inside the run: next TL
-        bit     7, h
-        exx
-        jr      z, .tin
+        bit     7, h                ; inside the run: next TL
+        jr      nz, .trend
+        ld      a, iyl
+        rra
+        jr      nc, .tin            ; even cx: trace
+        ld      a, ixh
+        cp      2
+        jr      c, .tin             ; second cell of the run: trace
+        jr      .tod
+.trend:
         ld      a, ixl              ; the run ended in the previous cell
         ld      (TREM), a
         jp      .rowdone
@@ -578,20 +613,75 @@ SPHERE_PASS:
         dec     a
         ld      (TREM), a
         jp      .rowdone
+.tor:                               ; odd cell (TL hit), x-2 deferred:
+        exx                         ; SH[x-2] := (SH[x-3] + SH[x-1] + 1) / 2
+        push    iy
+        pop     hl
+        ld      a, h
+        add     a, (SH0-M0)>>8
+        ld      h, a
+        dec     l
+        ld      a, (hl)
+        dec     l
+        dec     l
+        add     a, (hl)
+        inc     a
+        rra
+        inc     l
+        ld      (hl), a
+        exx
+.tod:                               ; odd cell, TL hit: defer its shade
+        ld      (PCC), hl
+        ld      (PCIY), iy
+        ADV16
+        bit     7, h
+        jr      nz, .tpe            ; TR missed: the run ends here
+        ld      (iy+0), 3
+        ADV16
+        inc     iy
+        dec     ixl
+        jr      z, .tpl
+        bit     7, h
+        jr      nz, .tpr            ; the run ended at the deferred cell
+        call    HITL                ; even cell after a deferred one: trace
+        ADV16
+        bit     7, h
+        jr      nz, .tpe            ; TR missed: the run ends here
+        ld      (iy+0), 3
+        ADV16
+        inc     iy
+        dec     ixl
+        jr      z, .tpl
+        bit     7, h
+        jr      z, .tor             ; the run goes on: resolve, defer next
+.tpr:
+        ld      a, ixl              ; the run ended in the previous cell
+        ld      (TREM), a
+        jr      .tpx
+.tpl:
+        xor     a
+        ld      (TREM), a
+        jr      .tpx
+.tpe:
+        ld      (iy+0), 1
+        ld      a, ixl
+        dec     a
+        ld      (TREM), a
+.tpx:                               ; the deferred cell is near the run end:
+        ld      hl, (PCC)           ; trace it after all
+        ld      iy, (PCIY)
+        call    HITL
+        jp      .rowdone
 .bcell:                             ; ---- bottom half: bits 4, 8, refine
         ld      a, (iy+0)           ; before the run; A = the top bits
-        exx
         bit     7, h
-        exx
         jr      z, .blh
-        ADVANCE
-        exx
+        ADV16
         bit     7, h
-        exx
         jr      z, .brh
         or      a                   ; no bottom hit
         call    nz, REFINE          ; top bits only: edge cell
-        ADVANCE
+        ADV16
         inc     iy
         dec     ixl
         jp      nz, .bcell
@@ -613,30 +703,26 @@ SPHERE_PASS:
         xor     a
 .bls:
         or      4
-        ADVANCE
-        exx
+        ADV16
         bit     7, h
-        exx
         jr      nz, .bre            ; BR missed: the run ends here
         or      8
         ld      (iy+0), a
         cp      15
         call    nz, REFINE          ; coarse mask 1..14: edge cell
 .bnext:
-        ADVANCE
+        ADV16
         inc     iy
         dec     ixl
         jp      z, .rowdone
         ld      a, (iy+0)           ; inside the run: next BL
-        exx
         bit     7, h
-        exx
         jr      z, .blh
         jr      .b2c                ; the run ended in the previous cell
 .bre:
         ld      (iy+0), a
         call    REFINE
-        ADVANCE
+        ADV16
         inc     iy
         dec     ixl
         jp      z, .rowdone
@@ -644,11 +730,11 @@ SPHERE_PASS:
         ld      a, (TREM)           ; walk on only while top-hit cells remain
         cp      ixl
         jp      nc, .rowdone
-        ADVANCE
+        ADV16
         ld      a, (iy+0)
         or      a
         call    nz, REFINE          ; top bits only: edge cell
-        ADVANCE
+        ADV16
         inc     iy
         dec     ixl
         jr      nz, .b2c
@@ -674,6 +760,14 @@ SPHERE_PASS:
         ld      (BITL), a
         jr      .nrow
 .lower:
+        ld      hl, (RUV)           ; shading fit: next cell row
+        ld      de, (UYV)
+        add     hl, de
+        ld      (RUV), hl
+        ld      hl, (RVV)
+        ld      de, (VYV)
+        add     hl, de
+        ld      (RVV), hl
         ld      a, 1                ; bottom -> next cell row
         ld      (BITL), a
         ld      hl, (ROWCELL)
@@ -717,110 +811,82 @@ UNION:
         ret
 
 ; ============================================================================
-;  REFCONST - per sphere and frame: Q and the REFINE constants
-;    Z8 = dXY/8, Y8 = ddY/8, X8 = ddX/8   (exact: all multiples of 8)
-;    C2 = -4*Z8,  C1 = ddX + C2,  C0 = Y8 + 2*Z8 - 3*X8,  Q = Ly^2 - Y8
+;  REFCONST - per sphere and frame: the 16-bit REFINE constants, in units of
+;  2^k (x = ddX/2^k from the record, y = ddY/2^k, z = dXY/2^k):
+;    c2 = -(z >> 1), c1 = x + c2, c0 = (y + 2z - 3x) >> 3,
+;    fine second differences fx = x >> 2, fy = y >> 2, fxy = z >> 2;
+;  and the k-dependent shifts of HIT and REFINE.
 ; ============================================================================
 REFCONST:
-        ld      hl, R_DXY
-        ld      de, QDV
-        call    CPY32
-        ld      hl, QDV
-        call    SAR32
-        call    SAR32
-        call    SAR32               ; QDV = Z8
-        ld      hl, QDV
-        ld      de, C2V
-        call    CPY32
-        ld      hl, C2V
-        call    SHL32
-        call    SHL32
-        call    NEG32               ; C2 = -4*Z8
-        ld      hl, R_DDX
-        ld      de, C1V
-        call    CPY32
-        ld      hl, C1V
-        ld      de, C2V
-        call    ADD32               ; C1 = ddX + C2
-        ld      hl, R_DDY
-        ld      de, C0V
-        call    CPY32
-        ld      hl, C0V
-        call    SAR32
-        call    SAR32
-        call    SAR32               ; C0 = Y8
-        ld      a, (R_SY)           ; Ly = -sY/2 = 8 or 0
-        or      a
-        ld      hl, 0
-        jr      z, .ly0
-        ld      hl, 64
-.ly0:
-        ld      de, (C0V)
+        ld      hl, (R_DXY+1)       ; z
+        push    hl
+        SRA16
+        xor     a
+        sub     l
+        ld      l, a
+        sbc     a, a
+        sub     h
+        ld      h, a
+        ld      (C2K), hl           ; c2 = -(z >> 1)
+        ld      de, (R_X)
+        add     hl, de
+        ld      (C1K), hl           ; c1 = x + c2
+        pop     hl
+        push    hl
+        add     hl, hl
+        ld      de, (R_DDY+1)
+        add     hl, de              ; y + 2z
+        ld      de, (R_X)
         or      a
         sbc     hl, de
-        ld      (QV), hl            ; Q = Ly^2 - Y8
-        ld      hl, C0V
-        ld      de, QDV
-        call    ADD32
-        ld      hl, C0V
-        ld      de, QDV
-        call    ADD32               ; C0 = Y8 + 2*Z8
-        ld      hl, R_DDX
-        ld      de, QDV
-        call    CPY32
-        ld      hl, QDV
-        call    SAR32
-        call    SAR32
-        call    SAR32               ; QDV = X8
-        ld      b, 3
-.x3:
-        push    bc
-        ld      hl, C0V
-        ld      de, QDV
-        call    SUB32
-        pop     bc
-        djnz    .x3                 ; C0 -= 3*X8
+        or      a
+        sbc     hl, de
+        or      a
+        sbc     hl, de              ; - 3x
+        SRA16
+        SRA16
+        SRA16
+        ld      (C0K), hl
+        pop     hl
+        SRA16
+        SRA16
+        ld      (FXYV), hl          ; fxy = z >> 2
+        ld      hl, (R_DDY+1)
+        SRA16
+        SRA16
+        ld      (FYV), hl           ; fy = y >> 2
+        ld      hl, (R_X)
+        SRA16
+        SRA16
+        ld      (FXV), hl           ; fx = x >> 2
+        ld      a, (R_K)
+        sub     5
+        ld      (KSV), a            ; k - 5 = 0..2
         ret
 
 ; ============================================================================
 ;  REFINE - edge cell: 16 fine rays (one per 2x2 pixels).  Called right
-;  after the cell's BR coarse ray: disc in HL':HL, its x difference in
-;  DE':DE, ddX in BC':BC.  With doubled ray coordinates (disc2 = 4*disc)
-;  the fine ray (p,q) is at offset (2p-5, 5-2q) from BR, and
-;    F(3,3) = 4D + d1 - 4W + C0,  W = Ly*s - Q*dy  (s, dy of the BR ray)
-;    p-1 step: -2*d1 + C1,  q-1 step: 8W + C2,
-;    second differences ddX (p), ddY (q), dXY (cross) as in the coarse walk.
-;  The Q*dy terms are per cell row (RROW: K0 = C0 + 4*Q*dy, K1 = C2 -
-;  8*Q*dy) and Ly is 8 or 0, so F(3,3) = 4D + d1 - 32s + K0 and the q step
-;  is 64s + K1 (the s terms only if Ly = 8).
-;  Stores the 16-bit fine mask (bit q*4+p) to FM0/FM1.  Keeps all registers
-;  but AF.
+;  after the cell's BR coarse ray: c in HL, d in DE, x in BC (16-bit walk,
+;  units of 2^k).  The fine rays are walked in 16 bits in the same units
+;  (disc2 / 2^(k+2), disc2 = 4*disc in doubled ray coordinates); the fine
+;  ray (p,q) lies at offset (2p-5, 5-2q) from BR:
+;    st = 32*s >> k (0 if Ly = 0), s = s of the BR ray,
+;    F(3,3) = c + ((d + r0 - st) >> 2),  q step (2*st + r1) >> 2,
+;    p step (c1 - 2d) >> 2, second differences fx (p), fy (q), fxy (cross);
+;  r0 = c0 + q4, r1 = c2 - 2*q4 per cell row (RROW), q4 = 4*Q*dy >> k.
+;  Stores the 16-bit fine mask (bit q*4+p) to FM0/FM1.  Keeps all
+;  registers but AF and the alternate set.
 ; ============================================================================
 REFINE:
-        ld      (T0), hl
-        ld      (T2), de
+        ld      (T0), hl            ; c
+        ld      (T2), de            ; d
         exx
-        ld      (T0+2), hl
-        ld      (T2+2), de
-        push    hl
-        push    de
-        push    bc
-        exx
-        push    hl
-        push    de
-        push    bc
-        push    ix
         ld      hl, (ROWCELL)
         ld      de, (QROW)
         or      a
         sbc     hl, de
-        call    nz, RROW            ; new cell row: K0, K1
-        ; ---- p step: ROWFP = C1 - 2*d1 ----
-        LDH32   C1V
-        SUBH32  T2
-        SUBH32  T2
-        STH32   ROWFP
-        ; ---- s of the BR ray (a right sample), 0 if Ly = 0 ----
+        call    nz, RROW            ; new cell row: r0, r1
+        ; ---- st = s >> (k-5) of the BR ray (a right sample), 0 if Ly = 0
         ld      hl, 0
         ld      a, (R_SY)           ; sY = -2*Ly: low byte 0 iff Ly = 0
         or      a
@@ -837,103 +903,101 @@ REFINE:
         ld      d, (hl)
         ld      hl, (R_S)
         add     hl, de
+        ld      a, (KSV)
+        or      a
+        jr      z, .s0
+        ld      b, a
+.ss:
+        SRA16
+        djnz    .ss
 .s0:
-        ld      a, h
-        rla
-        sbc     a, a                ; sign extension
-        exx
-        ld      l, a
-        ld      h, a
-        exx
-        DBLH32
-        DBLH32
-        DBLH32
-        DBLH32
-        DBLH32                      ; 32s = 4*Ly*s
-        STH32   S32V
-        DBLH32                      ; 8*Ly*s
-        ADDH32  K1V
-        STH32   COLFQ               ; q step: 8W + C2
-        LDH32   T0
-        DBLH32
-        DBLH32
-        ADDH32  T2
-        SUBH32  S32V
-        ADDH32  K0V
-        ; ---- starts and p steps of the 4 fine rows ----
-        STH32   RF3                 ; F(3,3) = 4D + d1 - 4W + C0
-        ld      de, (COLFQ)
-        ld      bc, (R_DDY)
-        exx
-        ld      de, (COLFQ+2)
-        ld      bc, (R_DDY+2)
-        exx
-        ADVANCE                     ; row start += q step, q step += ddY
-        STH32   RF2
-        ADVANCE
-        STH32   RF1
-        ADVANCE
-        STH32   RF0
-        LDH32   ROWFP
-        ld      de, (R_DXY)
-        exx
-        ld      de, (R_DXY+2)
-        exx
-        add     hl, de              ; p step += dXY per row
-        exx
-        adc     hl, de
-        exx
-        STH32   PF2
+        ld      (STV), hl
+        ; ---- q step = (2*st + r1) >> 2
+        add     hl, hl
+        ld      de, (R1V)
         add     hl, de
-        exx
-        adc     hl, de
-        exx
-        STH32   PF1
+        SRA16
+        SRA16
+        ld      (QSV), hl
+        ; ---- F(3,3) = c + ((d + r0 - st) >> 2)
+        ld      hl, (T2)
+        ld      de, (R0V)
         add     hl, de
-        exx
-        adc     hl, de
-        exx
-        STH32   PF0
-        ld      bc, (R_DDX)
-        exx
-        ld      bc, (R_DDX+2)
-        exx
+        ld      de, (STV)
+        or      a
+        sbc     hl, de
+        SRA16
+        SRA16
+        ld      de, (T0)
+        add     hl, de
+        ld      (RF3), hl
+        ; ---- row starts: RF[q] = RF[q+1] + qs, qs += fy
+        ld      de, (QSV)
+        ld      bc, (FYV)
+        ADV16
+        ld      (RF2), hl
+        ADV16
+        ld      (RF1), hl
+        ADV16
+        ld      (RF0), hl
+        ; ---- p steps: PF3 = (c1 - 2d) >> 2, PF[q] = PF[q+1] + fxy
+        ld      hl, (T2)
+        add     hl, hl
+        ex      de, hl
+        ld      hl, (C1K)
+        or      a
+        sbc     hl, de
+        SRA16
+        SRA16
+        ld      (PF3), hl
+        ld      de, (FXYV)
+        add     hl, de
+        ld      (PF2), hl
+        add     hl, de
+        ld      (PF1), hl
+        add     hl, de
+        ld      (PF0), hl
+        ld      bc, (FXV)
         ; ---- rows q = 3..0, rays p = 3..0 ----
-        FROW    RF3, ROWFP
+        ld      hl, (RF3)
+        ld      de, (PF3)
         xor     a
-        FTEST   0x80
-        ADVANCE
-        FTEST   0x40
-        ADVANCE
-        FTEST   0x20
-        ADVANCE
-        FTEST   0x10
-        FROW    RF2, PF2
-        FTEST   0x08
-        ADVANCE
-        FTEST   0x04
-        ADVANCE
-        FTEST   0x02
-        ADVANCE
-        FTEST   0x01
+        FT16    0x80
+        ADV16
+        FT16    0x40
+        ADV16
+        FT16    0x20
+        ADV16
+        FT16    0x10
+        ld      hl, (RF2)
+        ld      de, (PF2)
+        FT16    0x08
+        ADV16
+        FT16    0x04
+        ADV16
+        FT16    0x02
+        ADV16
+        FT16    0x01
         ld      (FMV+1), a          ; rows 3, 2: high byte
-        FROW    RF1, PF1
+        ld      hl, (RF1)
+        ld      de, (PF1)
         xor     a
-        FTEST   0x80
-        ADVANCE
-        FTEST   0x40
-        ADVANCE
-        FTEST   0x20
-        ADVANCE
-        FTEST   0x10
-        FROW    RF0, PF0
-        FTEST   0x08
-        ADVANCE
-        FTEST   0x04
-        ADVANCE
-        FTEST   0x02
-        ADVANCE
-        FTEST   0x01
+        FT16    0x80
+        ADV16
+        FT16    0x40
+        ADV16
+        FT16    0x20
+        ADV16
+        FT16    0x10
+        ld      hl, (RF0)
+        ld      de, (PF0)
+        FT16    0x08
+        ADV16
+        FT16    0x04
+        ADV16
+        FT16    0x02
+        ADV16
+        FT16    0x01
         ld      e, a                ; rows 1, 0: low byte
         push    iy
         pop     hl
@@ -945,19 +1009,12 @@ REFINE:
         ld      h, a
         ld      a, (FMV+1)
         ld      (hl), a
-        pop     ix
-        pop     bc
-        pop     de
-        pop     hl
-        exx
-        pop     bc
-        pop     de
-        pop     hl
         exx
         ret
 
 ; RROW - per cell row of REFINE (IY -> a cell of the row): QROW, and
-; K0 = C0 + 4*Q*dy, K1 = C2 - 8*Q*dy with dy = 46 - 4*cy.  Clobbers all.
+; r0 = c0 + q4, r1 = c2 - 2*q4 with q4 = 4*Q*dy >> k = Q*dy >> (k-2),
+; dy = 46 - 4*cy.  Clobbers all (of the current set).
 RROW:
         ld      hl, (ROWCELL)
         ld      (QROW), hl
@@ -988,11 +1045,11 @@ RROW:
         neg
 .dyp:
         ld      c, a                ; |dy|
-        ld      a, (QV)             ; QDV = Q*|dy| (24 bits)
+        ld      a, (R_Q)            ; QDV = Q*|dy| (24 bits)
         ld      e, c
         call    MULU8
         ld      (QDV), hl
-        ld      a, (QV+1)
+        ld      a, (R_Q+1)
         ld      e, c
         call    MULU8
         ld      a, (QDV+1)
@@ -1009,18 +1066,25 @@ RROW:
         ld      hl, QDV
         call    NEG32               ; QDV = Q*dy
 .dyp2:
-        LDH32   QDV
-        DBLH32
-        DBLH32
-        STH32   QDV                 ; 4*Q*dy
-        ADDH32  C0V
-        STH32   K0V
-        LDH32   QDV
-        DBLH32
-        STH32   QDV                 ; 8*Q*dy
-        LDH32   C2V
-        SUBH32  QDV
-        STH32   K1V
+        ld      a, (KSV)
+        add     a, 3
+        ld      b, a                ; k - 2
+        ld      hl, QDV
+.sh:
+        call    SAR32
+        djnz    .sh
+        ld      hl, (QDV)           ; q4
+        ld      d, h
+        ld      e, l
+        ld      bc, (C0K)
+        add     hl, bc
+        ld      (R0V), hl           ; r0 = c0 + q4
+        ld      hl, (C2K)
+        or      a
+        sbc     hl, de
+        or      a
+        sbc     hl, de
+        ld      (R1V), hl           ; r1 = c2 - 2*q4
         ret
 
 ; ---- 32-bit helpers on memory operands (little endian) ----
@@ -1096,213 +1160,63 @@ ADD32:
         ret
 
 ; ============================================================================
-;  HITL / HITR - first covered sample of the cell at IY (its left / right
-;  sample), disc in HL':HL.  Shades the cell into the SH
-;  buffer exactly as model.shade:
-;    root = fsqrt(disc), num = -s - root, t = (num*|G|) >> 6 signed by G,
-;    v = clamp(((LLt + t) * M) >> 8, -32, 31), id = base + v + 32.
-;  Keeps all registers but AF (both sets, IX, IY).
+;  HITL / HITR - first covered sample of the cell at IY: shades the cell
+;  into the SH buffer from the normal map, as model.shade_nm:
+;    u = UXT[cx] + RU, v = VXT[cx] + RV (affine fit of the normal's x, y),
+;    id = base + NMAP[clamp(v>>8, 0, 31)*32 + clamp(u>>8, 0, 31)].
+;  Keeps all registers but AF and the alternate set.
 ; ============================================================================
 HITR:
-        ld      a, 2                ; STAB offset of the right sample
-        jr      HITC
 HITL:
-        xor     a
 HITC:
-        ld      (ROFS), a
-        push    hl
-        push    de
-        push    bc
-        ; ---- root = fsqrt(disc), disc < 2^24 ----
         exx
-        ld      a, l                ; disc bits 16..23
-        exx
-        or      a
-        jr      z, .small
-        ; disc >= 0x10000: e = 1..4 by the range of C = bits 16..23; the
-        ; window is the top byte of (C:H) >> 2e; root = SQT[window] << e
-        ld      c, a
-        cp      4
-        jr      c, .e1
-        cp      16
-        jr      c, .e2
-        cp      64
-        jr      c, .e3
-        ld      l, c                ; e = 4: window = C
-        ld      h, SQT>>8
-        ld      l, (hl)
-        ld      h, 0
-        add     hl, hl
-        add     hl, hl
-        add     hl, hl
-        add     hl, hl
-        jr      .root
-.e3:                                ; e = 3: (C << 2) | (H >> 6)
-        ld      a, h
-        rlca
-        rlca
-        and     3
-        ld      l, a
-        ld      a, c
-        add     a, a
-        add     a, a
-        or      l
-        ld      l, a
-        ld      h, SQT>>8
-        ld      l, (hl)
-        ld      h, 0
-        add     hl, hl
-        add     hl, hl
-        add     hl, hl
-        jr      .root
-.e2:                                ; e = 2: (C << 4) | (H >> 4)
-        ld      a, h
-        rrca
-        rrca
-        rrca
-        rrca
-        and     0x0F
-        ld      l, a
-        ld      a, c
-        rlca
-        rlca
-        rlca
-        rlca
-        and     0xF0
-        or      l
-        ld      l, a
-        ld      h, SQT>>8
-        ld      l, (hl)
-        ld      h, 0
-        add     hl, hl
-        add     hl, hl
-        jr      .root
-.e1:                                ; e = 1: (C:H) >> 2
-        srl     c
-        rr      h
-        srl     c
-        rr      h
-        ld      l, h
-        ld      h, SQT>>8
-        ld      l, (hl)
-        ld      h, 0
-        add     hl, hl
-        jr      .root
-.small:                             ; disc < 0x10000: scale up to >= 0x4000
-        ld      a, h
-        or      l
-        jr      z, .root            ; disc = 0: root = 0
-        ld      b, 0
-.up:
-        ld      a, h
-        cp      0x40
-        jr      nc, .lk
-        add     hl, hl
-        add     hl, hl
-        inc     b
-        jr      .up
-.lk:
-        ld      l, h
-        ld      h, SQT>>8
-        ld      l, (hl)
-        ld      h, 0
-        inc     b
-        dec     b
-        jr      z, .root
-.rsl:
-        srl     l
-        djnz    .rsl
-.root:
-        ex      de, hl              ; DE = root
-        ; ---- num = -(s + root), s = s0 + STAB[4*cx + ROFS] ----
         ld      a, iyl
         and     31
         add     a, a
-        add     a, a
-        ld      hl, ROFS
-        add     a, (hl)
         ld      l, a
-        ld      h, STAB>>8
-        ld      a, (hl)
+        ld      h, UXT>>8
+        ld      e, (hl)
         inc     l
-        ld      h, (hl)
+        ld      d, (hl)             ; UXT[cx]
+        ld      a, l
+        add     a, VXT-UXT-1
         ld      l, a
-        ld      bc, (R_S)
-        add     hl, bc              ; s
-        add     hl, de              ; s + root <= 0
-        xor     a
-        sub     l
-        ld      l, a
+        ld      c, (hl)
+        inc     l
+        ld      b, (hl)             ; VXT[cx]
+        ld      hl, (RUV)
+        add     hl, de
+        ld      a, h                ; u index
+        cp      32
+        jr      c, .uok
+        add     a, a                ; out of 0..31: 0 if negative, else 31
         sbc     a, a
-        sub     h
-        ld      h, a                ; num (0..0x3FFF)
-        ex      de, hl
-        ; ---- G of the cell ----
-        push    iy
-        pop     hl
-        ld      bc, (GOFS)
-        add     hl, bc              ; -> GTAB[cell]
-        ld      a, (hl)
-        ld      (GV), a
-        or      a
-        jp      p, .gp
-        neg
-.gp:
-        ld      c, a                ; C = |G|
-        ld      a, d
-        ld      (NUMH), a
-        ld      a, e
-        MULQ                        ; DE = num lo * |G|
-        push    de
-        ld      a, (NUMH)
-        MULQ                        ; DE = num hi * |G|
-        pop     hl
-        ld      a, e
-        add     a, h
+        cpl
+        and     31
+.uok:
         ld      e, a
-        jr      nc, .nc
-        inc     d                   ; DE = (num*|G|) >> 8
-.nc:
-        ex      de, hl
-        add     hl, hl
-        add     hl, hl
-        ld      a, e
-        rlca
-        rlca
-        and     3
-        or      l
-        ld      l, a                ; HL = (num*|G|) >> 6
-        ld      a, (GV)
-        or      a
-        jp      p, .tp
-        xor     a
-        sub     l
-        ld      l, a
-        sbc     a, a
-        sub     h
-        ld      h, a                ; t*(D.L) negative
-.tp:
-        ld      de, (R_LLT)
-        add     hl, de              ; n.L
-        ld      d, h
-        ld      e, l
-        add     hl, hl
-.mpatch:
-        add     hl, hl              ; patched per sphere: M = 5 / nop: M = 3
-        add     hl, de              ; n.L * M
-        ld      a, h                ; v = HL >> 8, clamped to -32..31
-        or      a
-        jp      m, .vn
+        ld      hl, (RVV)
+        add     hl, bc
+        ld      a, h                ; v index
         cp      32
         jr      c, .vok
-        ld      a, 31
-        jr      .vok
-.vn:
-        cp      0xE0
-        jr      nc, .vok
-        ld      a, 0xE0
+        add     a, a
+        sbc     a, a
+        cpl
+        and     31
 .vok:
-        add     a, 32
+        rrca
+        rrca
+        rrca                        ; (v & 7) << 5 | v >> 3
+        ld      d, a
+        and     0xE0
+        or      e
+        ld      l, a
+        ld      a, d
+        and     3
+        add     a, NMAP>>8
+        ld      h, a
+        ld      a, (hl)             ; 0..63
         ld      hl, R_BASE
         add     a, (hl)
         ld      b, a
@@ -1312,9 +1226,70 @@ HITC:
         add     a, (SH0-M0)>>8      ; SH buffer = M buffer + 6 pages
         ld      h, a
         ld      (hl), b
-        pop     bc
-        pop     de
-        pop     hl
+        exx
+        ret
+
+; ----------------------------------------------------------------------------
+;  SHSETUP - per sphere: UXT/VXT[cx] = U0/V0 + UX/VX * (cx - xlo) over the
+;  box, RU = RV = 0, UYV/VYV = UY/VY from AFFTAB[phase*2 + sphere].
+; ----------------------------------------------------------------------------
+SHSETUP:
+        ld      a, (THETA)
+        rrca
+        and     0x7F
+        add     a, a
+        ld      hl, SIV
+        add     a, (hl)             ; phase*2 + sphere
+        ld      l, a
+        ld      h, 0
+        add     hl, hl
+        add     hl, hl              ; *4
+        ld      d, h
+        ld      e, l
+        add     hl, hl              ; *8
+        add     hl, de              ; *12
+        ld      de, AFFTAB
+        add     hl, de
+        push    hl
+        pop     ix
+        ld      hl, 0
+        ld      (RUV), hl
+        ld      (RVV), hl
+        ld      l, (ix+4)
+        ld      h, (ix+5)
+        ld      (UYV), hl
+        ld      l, (ix+10)
+        ld      h, (ix+11)
+        ld      (VYV), hl
+        ld      a, (R_XLO)
+        add     a, a
+        ld      l, a
+        ld      h, UXT>>8
+        ld      e, (ix+0)           ; U0
+        ld      d, (ix+1)
+        ld      c, (ix+2)           ; UX
+        ld      b, (ix+3)
+        call    .col
+        ld      a, (R_XLO)
+        add     a, a
+        add     a, VXT-UXT
+        ld      l, a
+        ld      e, (ix+6)           ; V0
+        ld      d, (ix+7)
+        ld      c, (ix+8)           ; VX
+        ld      b, (ix+9)
+.col:                               ; (HL) := DE, DE += BC over NCOLS cells
+        ld      a, (NCOLS)
+.cl:
+        ld      (hl), e
+        inc     l
+        ld      (hl), d
+        inc     l
+        ex      de, hl
+        add     hl, bc
+        ex      de, hl
+        dec     a
+        jr      nz, .cl
         ret
 
 ; ----------------------------------------------------------------------------

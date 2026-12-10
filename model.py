@@ -1,4 +1,5 @@
-# model.py - exact integer model of the anti-aliased ray tracer (v3).
+# model.py - exact integer model of the anti-aliased ray tracer (v6:
+# 16-bit disc walk, see walk_params).
 #
 # Shared by gen.py (builds the tables the Z80 code reads) and verify.py
 # (compares the emulator's screen with this model byte for byte).
@@ -89,55 +90,11 @@ def cell_G(cx, cy):
 GTAB = [cell_G(cx, cy) for cy in range(H) for cx in range(W)]
 assert all(-127 <= g <= 127 for g in GTAB)
 
-# fsqrt: normalise x to 0x4000..0xFFFF in steps of 4, look up the top byte
-SQT = [0] * 256
-for h in range(64, 256):
-    SQT[h] = math.isqrt(h * 256 + 128)
+# root table: SQT[h] ~ 16*sqrt(h + 0.5), SQT[128 + h] ~ 16*sqrt(2h + 1):
+# sqrt(c * 2^k) ~ SQT[128*(k&1) + (c >> 8)] << (k >> 1), see fsqrt16
+SQT = [round(16 * math.sqrt(h + 0.5)) for h in range(128)] + \
+      [min(255, round(16 * math.sqrt(2 * h + 1))) for h in range(128)]
 assert max(SQT) <= 255
-
-
-def fsqrt(x):
-    assert 0 <= x < 1 << 24
-    if x == 0:
-        return 0
-    e = 0
-    while x >= 0x10000:
-        x >>= 2
-        e += 1
-    while x < 0x4000:
-        x <<= 2
-        e -= 1
-    r = SQT[x >> 8]
-    return r << e if e >= 0 else r >> -e
-
-
-def shade(sp, s, disc, G):
-    root = fsqrt(disc)
-    num = -s - root
-    assert 0 <= num < 0x4000, num
-    t = (num * abs(G)) >> 6
-    if G < 0:
-        t = -t
-    nlt = sp['LLt'] + t
-    prod = nlt * sp['M']
-    assert -32768 <= prod < 32768, prod
-    v = max(-32, min(31, prod >> 8))
-    return sp['base'] + v + 32
-
-
-def disc2_of(sp, cx, cy, p, q):
-    dx2, dy2 = 8 * cx + 2 * p - 129, 97 - 8 * cy - 2 * q
-    s2 = sp['Lx'] * dx2 + sp['Ly'] * dy2 + sp['Lz'] * 128
-    return s2 * s2 - (dx2 * dx2 + dy2 * dy2 + 16384) * sp['Q']
-
-
-def fine_mask(sp, cx, cy):
-    m = 0
-    for q in range(4):
-        for p in range(4):
-            if disc2_of(sp, cx, cy, p, q) >= 0:
-                m |= 1 << (q * 4 + p)
-    return m
 
 
 def bbox(sp):
@@ -153,33 +110,234 @@ def bbox(sp):
     return min(xs), max(xs), min(ys), max(ys)
 
 
+# ---- 16-bit walk (v6) ----
+# The Z80 walks disc in 16 bits: c = disc / 2^k, k = 5..7 per sphere and
+# phase (the smallest that keeps every walked |disc|, |dX| below 30000).
+# Row starts are exact: the row recursion runs in 32 bits on values scaled
+# by 2^(8-k), and the 16-bit c, d of a row are their bytes 1..2 (floor).
+# Along a row: c += d, d += x with x = round(ddX / 2^k); d's start carries
+# a correction that centres x's rounding error on the row.  REFINE walks
+# its 16 fine rays in the same units (disc2 / 2^(k+2)).  Every value the
+# Z80 holds in 16 bits is asserted to fit, so the Z80 never wraps.
+
+def _s16(v):
+    assert -32768 <= v < 32768, v
+    return v
+
+
+def walk_params(ph, si):
+    key = (ph, si)
+    if key not in _WP:
+        _WP[key] = _walk_params(ph, si)
+    return _WP[key]
+
+
+_WP = {}
+
+
+def _walk_params(ph, si):
+    sp = sphere(ph, si)
+    bb = bbox(sp)
+    if bb is None:
+        return None
+    xlo, xhi, ylo, yhi = bb
+    mx = 0
+    for i in range(2 * ylo, 2 * yhi + 2):
+        for j in range(2 * xlo, 2 * xhi + 3):
+            d = disc_of(sp, j, i)
+            mx = max(mx, abs(d), abs(disc_of(sp, j + 1, i) - d))
+    k = 0
+    while mx >> k >= 30000:
+        k += 1
+    assert 5 <= k <= 7, k
+    S = 1 << (8 - k)
+    ddX = 8 * sp['Lx'] ** 2 - 8 * sp['Q']
+    ddY = 8 * sp['Ly'] ** 2 - 8 * sp['Q']
+    dXY = -8 * sp['Lx'] * sp['Ly']
+    x = (ddX * S + 128) >> 8                      # round(ddX / 2^k)
+    N = 2 * (xhi - xlo + 1)
+    comp = round((x * 256 - ddX * S) * (N - 1) / 2)
+    j0, i0 = 2 * xlo, 2 * ylo
+    D = disc_of(sp, j0, i0)
+    return dict(sp=sp, bb=bb, k=k, x=_s16(x), Q=sp['Q'],
+                DISC=D * S + 128,
+                DX=(disc_of(sp, j0 + 1, i0) - D) * S + 128 - comp,
+                DY=(disc_of(sp, j0, i0 + 1) - D) * S,
+                DDY=ddY * S, DXY=dXY * S, ddX=ddX)
+
+
+# ---- shading by a normal map (v7) ----
+# The normal's x, y of a sphere's hit points are close to an affine function
+# of the cell position; gen.py fits it per phase and sphere (least squares
+# over the exact normals of the hit rays): u, v = (n + 1) * 16 * 256, so
+# the high bytes index a 32x32 map of shades (NMAP).  The Z80 evaluates
+# u = U0 + UX*(cx-xlo) + UY*(cy-ylo) (v alike) by additions only.
+
+def _nmap_entry(iu, iv):
+    u, v = (iu + 0.5) / 16 - 1, (iv + 0.5) / 16 - 1
+    w = 1 - u * u - v * v
+    if w < 0:
+        n = math.sqrt(u * u + v * v)
+        u, v, w = u / n, v / n, 0.0
+    nz = -math.sqrt(w)
+    lu = math.sqrt(LDX * LDX + LDY * LDY + LDZ * LDZ)
+    sh = 30 * (u * LDX + v * LDY + nz * LDZ) / lu
+    return max(-32, min(31, math.floor(sh + 0.5))) + 32
+
+
+NMAP = [_nmap_entry(iu, iv) for iv in range(32) for iu in range(32)]
+_SP = {}
+
+
+def shade_params(ph, si):
+    """(U0, UX, UY, V0, VX, VY) of sphere si at phase ph, or None."""
+    key = (ph, si)
+    if key not in _SP:
+        _SP[key] = _shade_params(ph, si)
+    return _SP[key]
+
+
+def _shade_params(ph, si):
+    sp = sphere(ph, si)
+    bb = bbox(sp)
+    if bb is None:
+        return None
+    xlo, xhi, ylo, yhi = bb
+    Lv = (sp['Lx'], sp['Ly'], sp['Lz'])
+    pts = []
+    for i in range(2 * ylo, 2 * yhi + 2):
+        for j in range(2 * xlo, 2 * xhi + 2):
+            disc = disc_of(sp, j, i)
+            if disc < 0:
+                continue
+            dx, dy = sample_ray(j, i)
+            D = (dx, dy, DZ)
+            K = dx * dx + dy * dy + DZ * DZ
+            t = (-s_of(sp, j, i) - math.sqrt(disc)) / K
+            n = [(Lv[q] + t * D[q]) / sp['r'] for q in range(3)]
+            pts.append(((dx + 63) / 4 - xlo, (47 - dy) / 4 - ylo, n[0], n[1]))
+    # least squares a + b*x + c*y; a tiny ridge keeps tiny spheres solvable
+    A = [[0.0] * 3 for _ in range(3)]
+    bu, bv = [0.0] * 3, [0.0] * 3
+    for x, y, nx, ny in pts:
+        r = (1.0, x, y)
+        for p in range(3):
+            for q in range(3):
+                A[p][q] += r[p] * r[q]
+            bu[p] += r[p] * nx
+            bv[p] += r[p] * ny
+    for p in range(3):
+        A[p][p] += 1e-6 * len(pts)
+    out = []
+    for rhs in (bu, bv):
+        M3 = [A[p][:] + [rhs[p]] for p in range(3)]
+        for p in range(3):
+            piv = max(range(p, 3), key=lambda q: abs(M3[q][p]))
+            M3[p], M3[piv] = M3[piv], M3[p]
+            for q in range(3):
+                if q != p:
+                    f = M3[q][p] / M3[p][p]
+                    M3[q] = [M3[q][e] - f * M3[p][e] for e in range(4)]
+        a0, b0, c0 = (M3[p][3] / M3[p][p] for p in range(3))
+        out += [round((a0 + 1) * 4096), round(b0 * 4096), round(c0 * 4096)]
+    assert all(-32768 <= x < 32768 for x in out), out
+    return tuple(out)
+
+
+def shade_nm(P, bb, base, cx, cy):
+    U0, UX, UY, V0, VX, VY = P
+    xlo, ylo = bb[0], bb[2]
+    idx = []
+    for w in (U0 + UX * (cx - xlo) + UY * (cy - ylo),
+              V0 + VX * (cx - xlo) + VY * (cy - ylo)):
+        assert -32768 <= w < 32768, w
+        idx.append(max(0, min(31, w >> 8)))
+    return base + NMAP[idx[1] * 32 + idx[0]]
+
+
+def refine16(c, d, s, Ly, k, r0, r1, K):
+    """Fine mask of an edge cell from the 16-bit walk state at its BR ray."""
+    c1, fx, fy, fxy = K
+    st = _s16(s >> (k - 5)) if Ly else 0          # (32*s) >> k
+    F = _s16(c + (_s16(_s16(d + r0) - st) >> 2))
+    qs = _s16(_s16(2 * st) + r1) >> 2
+    p3 = _s16(c1 - _s16(2 * d)) >> 2
+    RF, PF = [0] * 4, [0] * 4
+    RF[3], PF[3] = F, p3
+    for q in (2, 1, 0):
+        RF[q] = _s16(RF[q + 1] + qs)
+        qs = _s16(qs + fy)
+        PF[q] = _s16(PF[q + 1] + fxy)
+    mask = 0
+    for q in (3, 2, 1, 0):
+        f, dp = RF[q], PF[q]
+        for p in (3, 2, 1, 0):
+            if f >= 0:
+                mask |= 1 << (q * 4 + p)
+            if p:
+                f = _s16(f + dp)
+                dp = _s16(dp + fx)
+    return mask
+
+
 def trace(ph):
     """Per sphere: coarse masks[768] (bit TL=1 TR=2 BL=4 BR=8), shade ids
-    and 16-bit fine masks (0xFFFF for full cells, refined for edge cells)."""
+    and 16-bit fine masks (0xFFFF for full cells, refined for edge cells),
+    exactly as the Z80's 16-bit walk computes them."""
     out = []
     for si in range(2):
-        sp = sphere(ph, si)
         m = [0] * 768
         sh = [0] * 768
-        bb = bbox(sp)
-        if bb:
-            xlo, xhi, ylo, yhi = bb
-            for i in range(2 * ylo, 2 * yhi + 2):
-                for j in range(2 * xlo, 2 * xhi + 2):
-                    d = disc_of(sp, j, i)
-                    if d < 0:
-                        continue
-                    c = (i >> 1) * 32 + (j >> 1)
-                    bit = (1 << (j & 1)) << (2 * (i & 1))
-                    if m[c] == 0:
-                        sh[c] = shade(sp, s_of(sp, j, i), d, GTAB[c])
-                    m[c] |= bit
         fm = [0] * 768
-        for c in range(768):
-            if m[c] == 15:
-                fm[c] = 0xFFFF
-            elif m[c]:
-                fm[c] = fine_mask(sp, c & 31, c >> 5)
+        P = walk_params(ph, si)
+        if P:
+            sp, k = P['sp'], P['k']
+            SP = shade_params(ph, si)
+            xlo, xhi, ylo, yhi = P['bb']
+            x, y, z = P['x'], _s16(P['DDY'] >> 8), _s16(P['DXY'] >> 8)
+            c2 = _s16(-(z >> 1))
+            c1 = _s16(x + c2)
+            c0 = _s16(_s16(_s16(y + 2 * z) - 3 * x) >> 3)
+            K = (c1, x >> 2, y >> 2, z >> 2)
+            Ly = sp['Ly']
+            sX, sY = 2 * sp['Lx'], -2 * Ly
+            DISC, DX, DY = P['DISC'], P['DX'], P['DY']
+            s0 = s_of(sp, 2 * xlo, 2 * ylo)
+            for i in range(2 * ylo, 2 * yhi + 2):
+                cy, bottom = i >> 1, i & 1
+                c, d = _s16(DISC >> 8), _s16(DX >> 8)
+                if bottom:
+                    q4 = _s16((4 * P['Q'] * (46 - 4 * cy)) >> k)
+                    r0 = _s16(c0 + q4)
+                    r1 = _s16(_s16(c2 - q4) - q4)
+                for n in range(2 * (xhi - xlo + 1)):
+                    j = 2 * xlo + n
+                    cc = cy * 32 + (j >> 1)
+                    s = s0 + sX * n
+                    _s16(c)
+                    if c >= 0:
+                        if m[cc] == 0:
+                            sh[cc] = shade_nm(SP, P['bb'], sp['base'], j >> 1, cy)
+                        m[cc] |= (1 << (j & 1)) << (2 * bottom)
+                    if bottom and (j & 1) and 1 <= m[cc] <= 14:
+                        fm[cc] = refine16(c, d, s, Ly, k, r0, r1, K)
+                    c += d                # 16-bit sums wrap harmlessly;
+                    d += x                # values are checked where used
+                if not bottom:
+                    # every other cell inside the top-row run: mean shade
+                    xs = [u for u in range(32) if m[cy * 32 + u]]
+                    if xs:
+                        for u in range(xs[0] + 2, xs[-1] - 1):
+                            if u & 1:
+                                cc = cy * 32 + u
+                                sh[cc] = (sh[cc - 1] + sh[cc + 1] + 1) >> 1
+                DISC += DY
+                DY += P['DDY']
+                DX += P['DXY']
+                s0 += sY
+        for cc in range(768):
+            if m[cc] == 15:
+                fm[cc] = 0xFFFF
         out.append((m, sh, fm))
     return out
 
@@ -281,3 +439,26 @@ def screen(ph, bg, pat, ramp, bgdom):
         for r in range(8):
             scr[base + r * 256] = bs[r]
     return bytes(scr)
+
+
+# ---- screen after a sequence of frames (only changed cells are drawn) ----
+class Display:
+    """The screen after a sequence of frames, as the Z80 draws it."""
+
+    def __init__(self, bg, pat, ramp, bgdom):
+        self.t = (bg, pat, ramp, bgdom)
+        self.scr = bytearray(bg[:6912])
+        self.state = [(0xFF, 0, 0xFF)] * 768
+
+    def frame(self, ph):
+        for c, st in enumerate(cell_states(ph)):
+            if st == self.state[c]:
+                continue
+            self.state[c] = st
+            a, bs = compose_cell(st, c, *self.t)
+            cx, cy = c & 31, c >> 5
+            base = ((cy & 0x18) << 8) | ((cy & 7) << 5) | cx
+            self.scr[6144 + c] = a
+            for r in range(8):
+                self.scr[base + r * 256] = bs[r]
+        return bytes(self.scr)
